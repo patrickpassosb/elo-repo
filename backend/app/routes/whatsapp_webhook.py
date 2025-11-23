@@ -168,7 +168,7 @@ async def whatsapp_webhook(request: Request) -> JSONResponse:
             else:
                 mode = "texto"
 
-            await response_service.responder_usuario(
+            await response_service.send_response(
                 to=user_id,
                 text=reply,
                 mode=mode,

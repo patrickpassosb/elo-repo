@@ -80,26 +80,64 @@ async def _send_robust(to: str, text: str = "", audio_url: str | None = None) ->
             logger.error("Fallback Twilio não configurado.")
             raise exc
 
-async def responder_usuario(to: str, text: str, mode: str = "auto", context: Any | None = None) -> dict:
+async def _send_telegram(to: str, text: str, audio_url: str | None = None) -> None:
+    """Send message via Telegram."""
+    from telegram import Bot
+    import os
+    
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        logger.error("TELEGRAM_BOT_TOKEN not set")
+        return
+
+    bot = Bot(token=token)
+    
+    try:
+        if audio_url:
+            await bot.send_voice(chat_id=to, voice=audio_url, caption=text[:1024] if text else None)
+        else:
+            await bot.send_message(chat_id=to, text=text)
+    except Exception as e:
+        logger.error(f"Failed to send Telegram message: {e}")
+        raise
+
+async def send_response(to: str, text: str, mode: str = "auto", context: Any | None = None, platform: str = "whatsapp") -> dict:
     """
-    Always send text; optionally synthesize and send audio.
-    mode: "texto" | "texto+audio" | "auto" (usa settings.send_audio_default).
+    Send response to user via specified platform.
     """
     settings = get_settings()
     
-    # Send Text
-    provider_used = await _send_robust(to, text=text)
-    
     audio_sent = False
-    if _should_send_audio(mode, settings):
+    provider_used = platform
+
+    if platform == "telegram":
+        # Telegram Logic
         try:
-            audio_url = await tts_core.synthesize(text, context)
-            # Send Audio (separate message usually)
-            await _send_robust(to, audio_url=audio_url)
-            audio_sent = True
-        except Exception as exc:
-            logger.warning("Falha ao enviar áudio: %s", exc)
-            # Don't fail the whole response if audio fails, text was already sent
+            if _should_send_audio(mode, settings):
+                # Synthesize audio
+                audio_url = await tts_core.synthesize(text, context)
+                await _send_telegram(to, text, audio_url)
+                audio_sent = True
+            else:
+                await _send_telegram(to, text)
+        except Exception as e:
+            logger.error(f"Telegram send failed: {e}")
+            # Fallback to text if audio failed? 
+            # If text failed, we are done.
+            if not audio_sent:
+                 await _send_telegram(to, text)
+
+    else:
+        # WhatsApp Logic
+        provider_used = await _send_robust(to, text=text)
+        
+        if _should_send_audio(mode, settings):
+            try:
+                audio_url = await tts_core.synthesize(text, context)
+                await _send_robust(to, audio_url=audio_url)
+                audio_sent = True
+            except Exception as exc:
+                logger.warning("Falha ao enviar áudio: %s", exc)
 
     return {"provider": provider_used, "audio_sent": audio_sent}
 

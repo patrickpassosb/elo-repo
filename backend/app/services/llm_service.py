@@ -224,7 +224,7 @@ async def answer_user_question(
     user_prompt = (
         f"Histórico da conversa:\n{history_text}\n\n"
         f"Pergunta atual do usuário: {normalized_question}\n"
-        "Contexto federado (resuma em poucas linhas):\n"
+        "Informações relevantes:\n"
         f"{legislative_context or '- Sem contexto externo; responda com orientação geral e clara.'}\n"
         "Responda em português brasileiro simples, frases curtas, e inclua um exemplo prático quando ajudar a entender."
     )

@@ -17,7 +17,7 @@ async def provider_test(to: str = "5511999999999@c.us", text: str = "ping"):
     Send a test message using the active provider.
     """
     try:
-        result = await response_service.responder_usuario(to, text, mode="texto")
+        result = await response_service.send_response(to, text, mode="texto")
         return {"status": "ok", "provider_status": "delivered", "details": result}
     except Exception as exc:
         return {"status": "ok", "provider_status": "failed", "error": str(exc)}

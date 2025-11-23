@@ -13,7 +13,7 @@ async def handle_message(message: NormalizedMessage) -> dict[str, object]:
 
     settings = get_settings()
     mode = "texto+audio" if settings.send_audio_default else "texto"
-    await response_service.responder_usuario(
+    await response_service.send_response(
         to=message.user_id,
         text=answer,
         mode=mode,
