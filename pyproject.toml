@@ -16,7 +16,8 @@ dependencies = [
     "python-multipart>=0.0.9",
     "tenacity>=8.2.3",
     "sentry-sdk>=1.40.0",
-    "anyio>=4.2.0"
+    "anyio>=4.2.0",
+    "pypdf>=6.4.0",
 ]
 
 [project.optional-dependencies]
