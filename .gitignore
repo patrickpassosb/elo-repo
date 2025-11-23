@@ -8,4 +8,4 @@ __pycache__/
 .vscode/
 *.log
 .waha/
-._chat.txt
+_chat.txt
