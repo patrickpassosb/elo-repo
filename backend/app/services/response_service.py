@@ -88,12 +88,17 @@ async def _send_robust(to: str, text: str = "", audio_url: str | None = None) ->
             logger.error("Fallback Twilio não configurado.")
             raise exc
 
-async def responder_usuario(to: str, text: str, mode: str = "auto", context: Any | None = None) -> dict:
+async def send_response(to: str, text: str, mode: str = "auto", context: Any | None = None, platform: str = "whatsapp") -> dict:
     """
-    Always send text; optionally synthesize and send audio.
-    mode: "texto" | "texto+audio" | "auto" (usa settings.send_audio_default).
+    Send response to user via specified platform.
     """
-    is_telegram, chat_id = _resolve_telegram_target(to, context)
+    # Check for Telegram platform explicitly or via context
+    is_telegram = platform == "telegram"
+    if not is_telegram:
+        is_telegram, chat_id = _resolve_telegram_target(to, context)
+    else:
+        chat_id = to
+
     if is_telegram:
         return await _responder_telegram(chat_id, to, text, mode, context)
 
@@ -140,24 +145,33 @@ def _resolve_telegram_target(to: str, context: Any | None) -> Tuple[bool, str]:
 async def _load_bytes_from_url(url: str) -> bytes | None:
     """Busca bytes a partir de uma URL http(s) ou caminho local resolvido pelo /media."""
     parsed = urlparse(url)
+    
+    # 1. Handle explicit file scheme or no scheme (local path)
     if parsed.scheme in ("", "file"):
-        path = Path(url.replace("file://", ""))
+        # Remove file:// prefix if present
+        clean_path = url.replace("file://", "")
+        # If it's a relative path starting with /media, prepend current dir
+        if clean_path.startswith("/media") or clean_path.startswith("\\media"):
+             clean_path = clean_path.lstrip("/\\")
+        
+        path = Path(clean_path)
+        if not path.is_absolute():
+            path = Path(os.getcwd()) / path
+            
         if path.exists():
             return path.read_bytes()
+        else:
+            logger.warning("Arquivo local não encontrado: %s", path)
+            return None
 
-    media_root = Path(os.getcwd())
-    if parsed.path.startswith("/media/"):
-        candidate = media_root / parsed.path.lstrip("/")
-        if candidate.exists():
-            return candidate.read_bytes()
-
+    # 2. Handle http/https URLs
     try:
         async with httpx.AsyncClient(timeout=20) as client:
             resp = await client.get(url)
             resp.raise_for_status()
             return resp.content
-    except Exception:
-        logger.warning("Não foi possível baixar mídia para Telegram: %s", url)
+    except Exception as e:
+        logger.warning("Não foi possível baixar mídia para Telegram: %s (%s)", url, e)
         return None
 
 

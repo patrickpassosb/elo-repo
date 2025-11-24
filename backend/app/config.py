@@ -52,13 +52,6 @@ class Settings(BaseSettings):
     twilio_auth_token: str | None = None
     twilio_whatsapp_number: str | None = None
 
-    # Telegram settings
-    telegram_enabled: bool = Field(default=False)
-    telegram_bot_token: str | None = None
-    telegram_webhook_secret: str | None = None
-    telegram_base_url: str = Field(default="https://api.telegram.org")
-    telegram_sandbox_mode: bool = Field(default=True)
-
     redis_url: str | None = None
 
     api_camara_base_url: str | None = None
@@ -69,6 +62,10 @@ class Settings(BaseSettings):
     log_format: str = Field(default="text") # text or json
     sentry_dsn: str | None = Field(default=None)
     send_audio_default: bool = Field(default=True)
+    telegram_enabled: bool = Field(default=True)
+    telegram_sandbox_mode: bool = Field(default=False)
+    telegram_bot_token: str | None = Field(default=None)
+    telegram_base_url: str = Field(default="https://api.telegram.org")
 
 
 @lru_cache()

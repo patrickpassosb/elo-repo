@@ -16,7 +16,11 @@ dependencies = [
     "python-multipart>=0.0.9",
     "tenacity>=8.2.3",
     "sentry-sdk>=1.40.0",
-    "anyio>=4.2.0"
+    "anyio>=4.2.0",
+    "pypdf>=6.4.0",
+    "requests>=2.32.5",
+    "python-telegram-bot>=22.5",
+    "python-pptx>=1.0.2",
 ]
 
 [project.optional-dependencies]
@@ -25,8 +29,8 @@ test = [
     "pytest-asyncio>=0.23.0"
 ]
 
-[tool.uv]
-dev-dependencies = [
+[dependency-groups]
+dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
     "ruff>=0.1.0"

@@ -1,234 +1,181 @@
 import logging
-import tempfile
-from typing import Any, Dict, Tuple
+import os
+from typing import Optional, Dict, Any
+from fastapi import APIRouter, Request, HTTPException, Depends
+from telegram import Update, Bot
+from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, filters
 
-import httpx
-from fastapi import APIRouter, Request, status
-from fastapi.responses import JSONResponse
-
-from backend.app.config import Settings, get_settings
-from backend.app.core.router.intents import dispatch_message, normalize_text
+from backend.app.core.router.intents import detect_intent, Intent
+from backend.app.core.flows.elo_flow import handle_message as handle_elo
+from backend.app.core.flows.votos_flow import handle_message as handle_votos
+from backend.app.core.flows.oraculo_flow import handle_message as handle_oraculo
+from backend.app.services.response_service import send_response
 from backend.app.models.schemas import NormalizedMessage
-from backend.app.services import response_service, stt_service
 
-router = APIRouter(prefix="/webhook/telegram", tags=["telegram"])
-logger = logging.getLogger("elo.telegram")
+logger = logging.getLogger(__name__)
 
+router = APIRouter()
 
-async def _validate_secret(request: Request, settings: Settings) -> bool:
-    secret = settings.telegram_webhook_secret
-    if not secret:
-        return True
-    header_token = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
-    if header_token != secret:
-        logger.warning("[TELEGRAM] Secret inválido no webhook.")
-        return False
-    return True
+# Initialize Bot
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+bot = Bot(token=TELEGRAM_TOKEN) if TELEGRAM_TOKEN else None
 
-
-async def _get_file_path(file_id: str, settings: Settings) -> str | None:
-    if settings.telegram_sandbox_mode:
-        logger.info("[TELEGRAM] Sandbox ativo: não buscando file_path para %s", file_id)
-        return None
-    if not settings.telegram_bot_token:
-        logger.warning("[TELEGRAM] BOT_TOKEN ausente, não é possível baixar mídia.")
-        return None
-
-    url = f"{settings.telegram_base_url.rstrip('/')}/bot{settings.telegram_bot_token}/getFile"
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.get(url, params={"file_id": file_id})
-            resp.raise_for_status()
-            data = resp.json()
-            if not data.get("ok"):
-                logger.error("[TELEGRAM] getFile falhou: %s", data)
-                return None
-            return data["result"].get("file_path")
-    except Exception:
-        logger.exception("[TELEGRAM] Erro ao chamar getFile")
-        return None
-
-
-async def _download_file(file_id: str, settings: Settings) -> Tuple[bytes | None, str | None, str | None]:
-    file_path = await _get_file_path(file_id, settings)
-    if not file_path or not settings.telegram_bot_token:
-        return None, None, None
-
-    download_url = f"{settings.telegram_base_url.rstrip('/')}/file/bot{settings.telegram_bot_token}/{file_path}"
-    try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.get(download_url)
-            resp.raise_for_status()
-            mime_type = resp.headers.get("content-type")
-            return resp.content, download_url, mime_type
-    except Exception:
-        logger.exception("[TELEGRAM] Falha ao baixar arquivo file_id=%s", file_id)
-        return None, None, None
-
-
-async def _extract_media(message: Dict[str, Any], settings: Settings) -> Tuple[str, bytes | None, str | None, str | None]:
+@router.post("/webhook/telegram")
+async def telegram_webhook(request: Request):
     """
-    Retorna (tipo, bytes, url, mime)
+    Handle incoming Telegram updates.
     """
-    if "photo" in message:
-        photos = message["photo"] or []
-        if photos:
-            file_id = photos[-1]["file_id"]
-            media_bytes, media_url, mime_type = await _download_file(file_id, settings)
-            return "image", media_bytes, media_url, mime_type or "image/jpeg"
-
-    if "document" in message:
-        doc = message["document"] or {}
-        file_id = doc.get("file_id")
-        if file_id:
-            media_bytes, media_url, mime_type = await _download_file(file_id, settings)
-            if not mime_type and doc.get("mime_type"):
-                mime_type = doc.get("mime_type")
-            return "file", media_bytes, media_url, mime_type
-
-    if "voice" in message:
-        voice = message["voice"] or {}
-        file_id = voice.get("file_id")
-        if file_id:
-            media_bytes, media_url, mime_type = await _download_file(file_id, settings)
-            if not mime_type and voice.get("mime_type"):
-                mime_type = voice.get("mime_type")
-            return "audio", media_bytes, media_url, mime_type or "audio/ogg"
-
-    if "audio" in message:
-        audio = message["audio"] or {}
-        file_id = audio.get("file_id")
-        if file_id:
-            media_bytes, media_url, mime_type = await _download_file(file_id, settings)
-            if not mime_type and audio.get("mime_type"):
-                mime_type = audio.get("mime_type")
-            return "audio", media_bytes, media_url, mime_type
-
-    return "text", None, None, None
-
-
-async def _transcribe_if_audio(normalized_type: str, media_bytes: bytes | None) -> str | None:
-    if normalized_type != "audio" or not media_bytes:
-        return None
+    if not TELEGRAM_TOKEN:
+        logger.error("TELEGRAM_BOT_TOKEN not set")
+        raise HTTPException(status_code=500, detail="Telegram not configured")
 
     try:
-        with tempfile.NamedTemporaryFile(delete=True, suffix=".ogg") as tmp:
-            tmp.write(media_bytes)
-            tmp.flush()
-            return await stt_service.transcribe_audio(tmp.name)
-    except Exception:
-        logger.exception("[TELEGRAM] Falha ao transcrever áudio.")
-        return None
+        data = await request.json()
+        update = Update.de_json(data, bot)
+        
+        if not update.message:
+            return {"status": "ignored", "reason": "no_message"}
 
+        # Extract user info
+        user_id = str(update.effective_user.id)
+        chat_id = str(update.effective_chat.id)
+        
+        # Normalize message
+        normalized_msg = await _normalize_telegram_message(update, user_id)
+        
+        if not normalized_msg:
+            return {"status": "ignored", "reason": "empty_message"}
 
-@router.post("")
-async def telegram_webhook(request: Request) -> JSONResponse:
-    settings = get_settings()
+        # Dispatch
+        await _dispatch_message(normalized_msg, chat_id)
+        
+        return {"status": "ok"}
 
-    if not await _validate_secret(request, settings):
-        return JSONResponse({"status": "forbidden"}, status_code=status.HTTP_401_UNAUTHORIZED)
+    except Exception as e:
+        logger.error(f"Error processing Telegram webhook: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
 
-    try:
-        payload = await request.json()
-    except Exception:
-        logger.exception("[TELEGRAM] JSON inválido recebido.")
-        return JSONResponse({"status": "error", "reason": "bad_json"}, status_code=400)
-
-    if settings.telegram_sandbox_mode:
-        logger.info("[TELEGRAM] payload simplificado recebido: %s", payload)
-
-    message = payload.get("message") or {}
-    chat = message.get("chat") or {}
-    chat_id = chat.get("id")
-    if not chat_id:
-        return JSONResponse({"status": "ignored", "reason": "no_chat"})
-
-    user_id = f"tg:{chat_id}"
-    text = message.get("text") or message.get("caption") or ""
-
-    normalized_type, media_bytes, media_url, mime_type = await _extract_media(message, settings)
-
-    if normalized_type == "audio" and media_bytes:
-        transcript = await _transcribe_if_audio(normalized_type, media_bytes)
-        if transcript:
-            text = transcript
-
-    normalized_text = normalize_text(text) if text else ""
-
-    normalized_message = NormalizedMessage(
-        user_id=user_id,
-        type=normalized_type,
-        text=normalized_text or None,
-        media_url=media_url,
-        media_bytes=media_bytes,
-        mime_type=mime_type,
-        provider="telegram",
-    )
-
-    # Handler específico para /start
-    if normalized_text == "/start":
-        greeting_text = (
-            "Olá! Eu sou o ELO, seu assistente virtual. "
-            "Estou aqui para te ajudar a entender documentos, leis e serviços públicos de um jeito simples e direto. "
-            "Pode me mandar áudio, imagem ou texto que eu te respondo. Como posso te ajudar hoje?"
+async def _normalize_telegram_message(update: Update, user_id: str) -> Optional[NormalizedMessage]:
+    """
+    Convert Telegram update to NormalizedMessage.
+    """
+    msg = update.message
+    
+    # 1. Text
+    if msg.text:
+        return NormalizedMessage(
+            user_id=user_id,
+            type="text",
+            text=msg.text,
+            platform="telegram"
         )
+    
+    # 2. Voice/Audio
+    if msg.voice or msg.audio:
         try:
-            await response_service.responder_usuario(
-                to=user_id,
-                text=greeting_text,
-                mode="texto+audio",  # Envia áudio e texto
-                context=normalized_message,
-            )
-            return JSONResponse({"status": "ok", "delivered": True, "intent": "start"})
-        except Exception:
-            logger.exception("[TELEGRAM] Falha ao enviar saudação inicial.")
-            return JSONResponse({"status": "error", "reason": "greeting_failed"}, status_code=500)
-
-    try:
-        routed = await dispatch_message(normalized_message)
-        reply = routed.get("text") or "Estou aqui para ajudar."
-        intent = routed.get("intent")
-        already_delivered = bool(routed.get("delivered"))
-    except Exception:
-        logger.exception("[TELEGRAM] Falha ao processar intenção.")
-        return JSONResponse(
-            {"status": "ok", "delivered": False, "reason": "intent_error"},
-            status_code=200,
-        )
-
-    try:
-        delivered = already_delivered
-        if not already_delivered:
-            # Detecta se o usuário pediu áudio explicitamente no texto
-            audio_keywords = ["audio", "áudio", "voz", "falar", "ouvir", "fala", "explique falando"]
-            user_wants_audio = any(k in normalized_text for k in audio_keywords)
+            file_obj = await (msg.voice or msg.audio).get_file()
+            file_bytes = await file_obj.download_as_bytearray()
             
-            mode = "texto+audio" if (normalized_type == "audio" or settings.send_audio_default or user_wants_audio) else "texto"
-            await response_service.responder_usuario(
-                to=user_id,
-                text=reply,
-                mode=mode,
-                context=normalized_message,
+            # Save to temp file for STT
+            import tempfile
+            from backend.app.services.stt_service import transcribe_audio
+            
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".ogg") as tmp:
+                tmp.write(file_bytes)
+                tmp_path = tmp.name
+            
+            try:
+                # Transcribe
+                transcription = await transcribe_audio(tmp_path)
+                logger.info(f"Audio transcribed: {transcription}")
+                
+                # Return as TEXT message so it can be routed to ELO/VOTOS
+                return NormalizedMessage(
+                    user_id=user_id,
+                    type="text", # Treat as text for intent detection
+                    text=transcription,
+                    platform="telegram"
+                )
+            finally:
+                # Cleanup
+                try:
+                    os.unlink(tmp_path)
+                except:
+                    pass
+                    
+        except Exception as e:
+            logger.error(f"Error processing audio: {e}")
+            return NormalizedMessage(
+                user_id=user_id,
+                type="text",
+                text="[Erro ao processar áudio]",
+                platform="telegram"
             )
-            delivered = True
-    except Exception:
-        logger.exception("[TELEGRAM] Falha ao enviar resposta.")
-        return JSONResponse(
-            {
-                "status": "ok",
-                "delivered": False,
-                "reason": "provider_error",
-                "answer_preview": reply,
-                "intent": intent,
-            },
-            status_code=200,
+        
+    # 3. Photo
+    if msg.photo:
+        # Get largest photo
+        photo = msg.photo[-1]
+        file_obj = await photo.get_file()
+        file_bytes = await file_obj.download_as_bytearray()
+        
+        return NormalizedMessage(
+            user_id=user_id,
+            type="image",
+            media_bytes=bytes(file_bytes),
+            mime_type="image/jpeg",
+            platform="telegram"
         )
 
-    return JSONResponse(
-        {
-            "status": "ok",
-            "delivered": delivered,
-            "answer_preview": reply,
-            "intent": intent,
-        }
+    # 4. Document (PDF)
+    if msg.document:
+        mime_type = msg.document.mime_type or ""
+        file_name = msg.document.file_name or ""
+        
+        # Check for PDF by mime type OR extension
+        if "pdf" in mime_type.lower() or file_name.lower().endswith(".pdf"):
+            file_obj = await msg.document.get_file()
+            file_bytes = await file_obj.download_as_bytearray()
+            
+            return NormalizedMessage(
+                user_id=user_id,
+                type="file",
+                media_bytes=bytes(file_bytes),
+                mime_type="application/pdf", # Force correct mime type
+                platform="telegram"
+            )
+            
+    return None
+
+async def _dispatch_message(message: NormalizedMessage, chat_id: str):
+    """
+    Route message to appropriate flow.
+    """
+    intent = detect_intent(message)
+    logger.info(f"Telegram Intent: {intent} for user {message.user_id}")
+
+    response_text = ""
+    
+    if intent == Intent.ELO:
+        response_text = await handle_elo(message)
+    elif intent == Intent.VOTOS:
+        response_text = await handle_votos(message)
+    elif intent == Intent.ORACULO:
+        response_text = await handle_oraculo(message)
+    else:
+        response_text = "Desculpe, não entendi."
+
+    # Detect if user wants audio
+    response_mode = "auto"
+    user_text = message.text.lower() if message.text else ""
+    if any(k in user_text for k in ["áudio", "audio", "voz", "falar", "falando", "ouvir"]):
+        response_mode = "texto+audio"
+        logger.info(f"User asked for audio (detected keywords). Setting mode={response_mode}")
+
+    # Send response back to Telegram
+    await send_response(
+        to=chat_id,  # Use chat_id for Telegram response
+        text=response_text,
+        mode=response_mode,
+        platform="telegram",
     )

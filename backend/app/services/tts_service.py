@@ -79,12 +79,10 @@ async def _call_tts_openai(text: str, settings: Settings) -> Tuple[str, bool]:
         logger.exception("%s TTS falhou: %s", provider.upper(), exc)
         return FALLBACK_AUDIO_URL, False
 
-    # Construct URL for WAHA
-    # Assuming backend is accessible at 'backend' hostname in Docker network
-    # Port 8000 is standard.
-    # TODO: Make base URL configurable via settings
-    api_url = getattr(settings, "api_public_url", "http://backend:8000")
-    full_url = f"{api_url}/media/tts/{filename}"
+    # Construct URL for WAHA or local use
+    # If we are running locally (no docker hostname resolution), return file path
+    # For now, we return file:// URI which response_service handles
+    full_url = f"file://{output_path.absolute()}"
     
     return full_url, True
 
